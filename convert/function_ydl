@@ -1,0 +1,239 @@
+# Drop-in replacement for the original ydl functions (Bash / Zsh).
+# Retains your existing prompt, pause, show_menu_1 and color variables.
+# Only use yt-dlp for media you are authorized to download.
+
+# Change these defaults in your main shell script, or export them beforehand.
+YDL_HEVC_CRF="${YDL_HEVC_CRF:-22}"
+YDL_HEVC_PRESET="${YDL_HEVC_PRESET:-medium}"
+
+# Function to display the menu header
+display_menu_header_ydl() {
+  printf '%b\n' "${MENU_1_COLOR:-}"
+  printf '%s\n' \
+    ' ╔═════════════════════════════════════════════════╗ ' \
+    ' ║                 Movies & TV Shows               ║ ' \
+    ' ║              YT-DLP to HEVC MP4 SCRIPT           ║ ' \
+    ' ╚═════════════════════════════════════════════════╝ '
+  printf '%b' "${RESET:-}"
+}
+
+prompt_for_type_ydl() {
+  prompt "\nIs it a TV show or a movie? (Enter 'tv' or 'movie'; default: tv): " type "tv"
+}
+
+prompt_for_show_details_ydl() {
+  prompt "\nEnter the show name (include periods between words): " show_name
+  prompt "Enter the season number (two digits; default: 01): " season_number "01"
+  prompt "Enter video resolution (e.g. 480p, 720p, or 1080p | default: 1080p): " show_resolution "1080p"
+  prompt "Enter the first episode number: " first_episode
+  prompt "Enter the last episode number: " last_episode
+}
+
+# Check yt-dlp, FFmpeg and FFprobe before starting.
+check_dependencies_ydl() {
+  local tool
+  for tool in yt-dlp ffmpeg ffprobe; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      printf 'Error: %s is not installed or is not in PATH.\n' "$tool" >&2
+      return 1
+    fi
+  done
+}
+
+# Convert 1080p (or 1080) to a numeric maximum video height.
+resolution_height_ydl() {
+  local height="${1%[pP]}"
+  if ! [[ "$height" =~ ^[1-9][0-9]{2,3}$ ]]; then
+    printf 'Invalid resolution: %s (use e.g. 480p, 720p or 1080p).\n' "$1" >&2
+    return 1
+  fi
+  printf '%s\n' "$height"
+}
+
+# Detect the primary video codec, excluding attached cover art.
+video_codec_ydl() {
+  ffprobe -v error -select_streams V:0 -show_entries stream=codec_name \
+    -of default=noprint_wrappers=1:nokey=1 "$1"
+}
+
+# Download all available manually supplied English and Spanish subtitle variants.
+# yt-dlp converts them directly to external .srt files; no VTT loop is needed.
+download_subtitles_ydl() {
+  local url="$1" target="$2" base
+  base="${target%.*}"
+  printf '\nDownloading available English and Spanish subtitles...\n'
+  yt-dlp --no-playlist --skip-download --no-overwrites \
+    --write-subs --no-write-auto-subs --no-embed-subs \
+    --sub-langs 'en.*,es.*' --sub-format 'srt/vtt/best' \
+    --convert-subs srt -o "${base//%/%%}.%(ext)s" -- "$url"
+}
+
+# Produce an HEVC MP4; reuse native HEVC without re-encoding its video.
+# Keep original download in a staging directory if anything fails.
+download_hevc_video_ydl() {
+  local url="$1" target="$2" height="$3"
+  local parent work_dir source converted codec final_codec format
+  local -a video_args
+
+  # Avoid overwriting an existing file, but allow subtitles to be retried.
+  if [ -e "$target" ]; then
+    if [ -s "$target" ] && [ "$(video_codec_ydl "$target")" = hevc ]; then
+      printf 'Existing HEVC file found; skipping video download: %s\n' "$target"
+      return 0
+    fi
+    printf 'Error: existing file is not confirmed HEVC; not overwriting %s\n' "$target" >&2
+    return 1
+  fi
+
+  parent=$(dirname "$target") || return 1
+  mkdir -p "$parent" || return 1
+  work_dir=$(mktemp -d "${parent}/.ydl-hevc.XXXXXXXX") || return 1
+  source="${work_dir}/source.mp4"
+  converted="${work_dir}/converted.mp4"
+
+  # Prefer compatible MP4 video + M4A audio, falling back to combined MP4.
+  # Limit the downloaded video to the requested resolution.
+  # At a comparable resolution, prefer native HEVC when the site offers it.
+  format="bv[ext=mp4][height<=${height}]+ba[ext=m4a]/b[ext=mp4][height<=${height}]"
+
+  printf '\nDownloading video (maximum %sp)...\n' "$height"
+  if ! yt-dlp --no-playlist --no-simulate \
+    -f "$format" -S 'res,vcodec:hevc' \
+    --merge-output-format mp4 --remux-video mp4 \
+    --add-metadata --no-write-subs --no-write-auto-subs --no-embed-subs \
+    -o "${work_dir//%/%%}/source.%(ext)s" -- "$url"; then
+    printf 'Download failed. Any partial files are retained in: %s\n' "$work_dir" >&2
+    return 1
+  fi
+
+  if [ ! -s "$source" ]; then
+    printf 'Error: expected MP4 not found. Check: %s\n' "$work_dir" >&2
+    return 1
+  fi
+
+  codec=$(video_codec_ydl "$source") || codec=''
+  if [ -z "$codec" ]; then
+    printf 'Error: could not identify downloaded video. Retained in: %s\n' "$work_dir" >&2
+    return 1
+  fi
+
+  if [ "$codec" = hevc ]; then
+    printf '\nAlready HEVC; copying video without quality loss...\n'
+    video_args=(-c:v copy)
+  else
+    printf '\nConverting %s to HEVC (x265, CRF %s, preset %s)...\n' \
+      "$codec" "$YDL_HEVC_CRF" "$YDL_HEVC_PRESET"
+    video_args=(-c:v libx265 -crf "$YDL_HEVC_CRF" -preset "$YDL_HEVC_PRESET")
+  fi
+
+  # Copy every downloaded audio/subtitle track, preserve metadata and chapters,
+  # and use hvc1 for improved compatibility with Apple devices and QuickTime.
+  if ! ffmpeg -nostdin -hide_banner -n -i "$source" \
+    -map 0:V:0 -map '0:a?' -map '0:s?' -map_metadata 0 -map_chapters 0 \
+    -c:a copy -c:s copy "${video_args[@]}" -tag:v hvc1 -movflags +faststart "$converted"; then
+    printf 'HEVC conversion failed. Original download retained in: %s\n' "$work_dir" >&2
+    return 1
+  fi
+
+  final_codec=$(video_codec_ydl "$converted") || final_codec=''
+  if [ ! -s "$converted" ] || [ "$final_codec" != hevc ]; then
+    printf 'Error: output did not pass HEVC verification. Original retained in: %s\n' "$work_dir" >&2
+    return 1
+  fi
+
+  # Only publish a verified file. Do not silently overwrite another download.
+  if ! mv -n "$converted" "$target" || [ -e "$converted" ] || [ ! -s "$target" ]; then
+    printf 'Error: could not publish final file. Files retained in: %s\n' "$work_dir" >&2
+    return 1
+  fi
+
+  # Remove only the original staging MP4 after the verified result is published.
+  if ! rm -f "$source" || ! rmdir "$work_dir" 2>/dev/null; then
+    printf 'Note: staging files remain in %s\n' "$work_dir"
+  fi
+
+  printf '\nSaved HEVC video: %s\n' "$target"
+}
+
+# Shared workflow for movies and episodes.
+download_video_and_subtitles_ydl() {
+  local url="$1" target="$2" height="$3"
+  download_hevc_video_ydl "$url" "$target" "$height" || return 1
+  if ! download_subtitles_ydl "$url" "$target"; then
+    printf 'Warning: video saved, but subtitle download/conversion failed.\n' >&2
+  fi
+  printf '\nFinished: %s\n' "$target"
+}
+
+# Function to handle TV show downloads.
+download_tv_show_ydl() {
+  local show_folder episode episode_number episode_url filename height
+  local season start finish
+
+  height=$(resolution_height_ydl "$show_resolution") || return 1
+  if ! [[ "$season_number" =~ ^[0-9]{1,4}$ && "$first_episode" =~ ^[0-9]{1,4}$ && "$last_episode" =~ ^[0-9]{1,4}$ ]]; then
+    printf 'Invalid season or episode number.\n' >&2
+    return 1
+  fi
+  season=$(printf '%02d' "$((10#$season_number))")
+  start=$((10#$first_episode))
+  finish=$((10#$last_episode))
+  if [ "$start" -gt "$finish" ]; then
+    printf 'The first episode must not exceed the last episode.\n' >&2
+    return 1
+  fi
+
+  show_folder="${show_name}_YouTube"
+  mkdir -p "$show_folder" || return 1
+
+  for ((episode = start; episode <= finish; episode++)); do
+    episode_number=$(printf '%02d' "$episode")
+    printf '\nEnter the URL for Season %s Episode %s (or leave it blank to skip): ' "$season" "$episode_number"
+    read -r episode_url || return 1
+    if [ -z "$episode_url" ]; then
+      printf 'Skipping Season %s Episode %s.\n' "$season" "$episode_number"
+      continue
+    fi
+
+    filename="${show_folder}/${show_name}.S${season}E${episode_number}.${height}p.WEBRip.x265.mp4"
+    if ! download_video_and_subtitles_ydl "$episode_url" "$filename" "$height"; then
+      printf 'Episode %s failed; continuing to next episode.\n' "$episode_number" >&2
+    fi
+  done
+}
+
+# Function to handle movie downloads.
+download_movie_ydl() {
+  local filename height
+  height=$(resolution_height_ydl "$movie_resolution") || return 1
+  filename="${movie_name}.${movie_year}.${height}p.WEBRip.x265.mp4"
+  printf '\nDownloading %s...\n' "$filename"
+  download_video_and_subtitles_ydl "$movie_url" "$filename" "$height"
+}
+
+# Main function (same entry point as your original script).
+ydl() {
+  display_menu_header_ydl
+  check_dependencies_ydl || return 1
+  prompt_for_type_ydl
+
+  case "$type" in
+    tv)
+      prompt_for_show_details_ydl
+      download_tv_show_ydl || printf '\nTV workflow did not complete.\n' >&2
+      ;;
+    movie)
+      prompt "\nEnter the name of the movie (include periods between words): " movie_name
+      prompt "\nEnter the year of the movie: " movie_year
+      prompt "Enter the resolution (e.g. 480p, 720p, or 1080p | default: 1080p): " movie_resolution "1080p"
+      prompt "Enter the movie URL: " movie_url
+      download_movie_ydl || printf '\nMovie workflow did not complete.\n' >&2
+      ;;
+    *)
+      printf '\nInvalid type. Please enter tv or movie.\n'
+      ;;
+  esac
+
+  pause
+  show_menu_1
+}
