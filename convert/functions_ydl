@@ -53,14 +53,15 @@ check_dependencies_ydl() {
 # Cookie options are optional, and the rest of the arguments are explicit.
 run_native_ydl() {
   local -a auth_args
-  auth_args=()
+  # Keep the array nonempty for compatibility with older Bash under set -u.
+  auth_args=(--ignore-config)
   if [ -n "${YDL_COOKIE_FILE:-}" ]; then
-    auth_args=(--cookies "$YDL_COOKIE_FILE")
+    auth_args=( "${auth_args[@]}" --cookies "$YDL_COOKIE_FILE" )
   fi
   if [ -n "${YDL_COOKIES_FROM_BROWSER:-}" ]; then
     auth_args=( "${auth_args[@]}" --cookies-from-browser "$YDL_COOKIES_FROM_BROWSER" )
   fi
-  command yt-dlp --ignore-config "${auth_args[@]}" "$@"
+  command yt-dlp "${auth_args[@]}" "$@"
 }
 
 # Convert 1080p (or 1080) to a numeric maximum video height.
