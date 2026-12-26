@@ -2,9 +2,14 @@
 # Retains your existing prompt, pause, show_menu_1 and color variables.
 # Only use yt-dlp for media you are authorized to download.
 
-# Change these defaults in your main shell script, or export them beforehand.
-YDL_HEVC_CRF="${YDL_HEVC_CRF:-22}"
-YDL_HEVC_PRESET="${YDL_HEVC_PRESET:-medium}"
+# MKV supports a wider range of native codecs. Set YDL_CONTAINER=mp4
+# before sourcing this file if you prefer compatible MP4/M4A streams.
+YDL_CONTAINER="${YDL_CONTAINER:-mkv}"
+
+# External yt-dlp config is intentionally ignored to prevent re-encoding
+# options from silently taking effect. Optional authentication:
+# YDL_COOKIE_FILE="/path/to/cookies.txt"
+# YDL_COOKIES_FROM_BROWSER="firefox"
 
 # Function to display the menu header
 display_menu_header_ydl() {
@@ -12,7 +17,7 @@ display_menu_header_ydl() {
   printf '%s\n' \
     ' ╔═════════════════════════════════════════════════╗ ' \
     ' ║                 Movies & TV Shows               ║ ' \
-    ' ║              YT-DLP to HEVC MP4 SCRIPT           ║ ' \
+    ' ║              YT-DLP: NATIVE SMALL FILES           ║ ' \
     ' ╚═════════════════════════════════════════════════╝ '
   printf '%b' "${RESET:-}"
 }
@@ -38,6 +43,24 @@ check_dependencies_ydl() {
       return 1
     fi
   done
+  case "$YDL_CONTAINER" in
+    mkv|mp4) ;;
+    *) printf 'Error: YDL_CONTAINER must be mkv or mp4.\n' >&2; return 1 ;;
+  esac
+}
+
+# Run yt-dlp without inheriting conversion-related options from a config.
+# Cookie options are optional, and the rest of the arguments are explicit.
+run_native_ydl() {
+  local -a auth_args
+  auth_args=()
+  if [ -n "${YDL_COOKIE_FILE:-}" ]; then
+    auth_args=(--cookies "$YDL_COOKIE_FILE")
+  fi
+  if [ -n "${YDL_COOKIES_FROM_BROWSER:-}" ]; then
+    auth_args=( "${auth_args[@]}" --cookies-from-browser "$YDL_COOKIES_FROM_BROWSER" )
+  fi
+  command yt-dlp --ignore-config "${auth_args[@]}" "$@"
 }
 
 # Convert 1080p (or 1080) to a numeric maximum video height.
@@ -53,7 +76,13 @@ resolution_height_ydl() {
 # Detect the primary video codec, excluding attached cover art.
 video_codec_ydl() {
   ffprobe -v error -select_streams V:0 -show_entries stream=codec_name \
-    -of default=noprint_wrappers=1:nokey=1 "$1"
+    -of default=noprint_wrappers=1:nokey=1 -i "$1"
+}
+
+# Detect the actual height for accurate release filenames.
+video_height_ydl() {
+  ffprobe -v error -select_streams V:0 -show_entries stream=height \
+    -of default=noprint_wrappers=1:nokey=1 -i "$1"
 }
 
 # Download all available manually supplied English and Spanish subtitle variants.
@@ -62,107 +91,115 @@ download_subtitles_ydl() {
   local url="$1" target="$2" base
   base="${target%.*}"
   printf '\nDownloading available English and Spanish subtitles...\n'
-  yt-dlp --no-playlist --skip-download --no-overwrites \
+  run_native_ydl --no-playlist --skip-download --no-overwrites \
     --write-subs --no-write-auto-subs --no-embed-subs \
     --sub-langs 'en.*,es.*' --sub-format 'srt/vtt/best' \
-    --convert-subs srt -o "${base//%/%%}.%(ext)s" -- "$url"
+    --convert-subs srt -o "${base//\%/%%}.%(ext)s" -- "$url"
 }
 
-# Produce an HEVC MP4; reuse native HEVC without re-encoding its video.
-# Keep original download in a staging directory if anything fails.
-download_hevc_video_ydl() {
-  local url="$1" target="$2" height="$3"
-  local parent work_dir source converted codec final_codec format
-  local -a video_args
+# Download native streams and remux (stream copy) only if necessary.
+# Resolution comes first; within that resolution, prefer the smallest
+# reported filesize, with lower bitrate as a secondary sort criterion.
+# When 1080p is absent, use the highest available resolution below it.
+# Pass a filename stem without resolution, codec or extension.
+download_native_video_ydl() {
+  local url="$1" stem="$2" height="$3"
+  local parent work_dir source codec actual_height format target existing container
+  container="$YDL_CONTAINER"
 
-  # Avoid overwriting an existing file, but allow subtitles to be retried.
-  if [ -e "$target" ]; then
-    if [ -s "$target" ] && [ "$(video_codec_ydl "$target")" = hevc ]; then
-      printf 'Existing HEVC file found; skipping video download: %s\n' "$target"
+  case "$container" in
+    mkv)
+      # Accept any native video/audio codec supported by Matroska.
+      format="bv*[height<=${height}]+ba/b[height<=${height}]"
+      ;;
+    mp4)
+      # Restrict source video to MP4 and separate audio to M4A.
+      format="bv*[ext=mp4][height<=${height}]+ba[ext=m4a]/b[ext=mp4][height<=${height}]"
+      ;;
+    *)
+      printf 'Error: YDL_CONTAINER must be mkv or mp4.\n' >&2
+      return 1
+      ;;
+  esac
+
+  # Only skip a prior file if its requested height and actual codec match
+  # the generated name. A previous lower-resolution fallback can be retried.
+  # Avoid Zsh's NOMATCH error when no previous files exist.
+  if [ -n "${ZSH_VERSION:-}" ]; then
+    setopt local_options nonomatch
+  fi
+  for existing in "$stem"."${height}p".WEBRip.*."$container"; do
+    [ -s "$existing" ] || continue
+    codec=$(video_codec_ydl "$existing") || continue
+    actual_height=$(video_height_ydl "$existing") || continue
+    if [ -n "$codec" ] && [ "$actual_height" = "$height" ] && \
+       [ "$existing" = "${stem}.${actual_height}p.WEBRip.${codec}.${container}" ]; then
+      YDL_LAST_OUTPUT="$existing"
+      printf 'Existing video found; skipping download: %s\n' "$existing"
       return 0
     fi
-    printf 'Error: existing file is not confirmed HEVC; not overwriting %s\n' "$target" >&2
-    return 1
-  fi
+  done
 
-  parent=$(dirname "$target") || return 1
+  parent=$(dirname "$stem") || return 1
   mkdir -p "$parent" || return 1
-  work_dir=$(mktemp -d "${parent}/.ydl-hevc.XXXXXXXX") || return 1
-  source="${work_dir}/source.mp4"
-  converted="${work_dir}/converted.mp4"
+  work_dir=$(mktemp -d "${parent}/.ydl-native.XXXXXXXX") || return 1
+  source="${work_dir}/source.${container}"
 
-  # Prefer compatible MP4 video + M4A audio, falling back to combined MP4.
-  # Limit the downloaded video to the requested resolution.
-  # At a comparable resolution, prefer native HEVC when the site offers it.
-  format="bv[ext=mp4][height<=${height}]+ba[ext=m4a]/b[ext=mp4][height<=${height}]"
-
-  printf '\nDownloading video (maximum %sp)...\n' "$height"
-  if ! yt-dlp --no-playlist --no-simulate \
-    -f "$format" -S 'res,vcodec:hevc' \
-    --merge-output-format mp4 --remux-video mp4 \
-    --add-metadata --no-write-subs --no-write-auto-subs --no-embed-subs \
-    -o "${work_dir//%/%%}/source.%(ext)s" -- "$url"; then
+  printf '\nDownloading the smallest available stream at up to %sp (%s)...\n' "$height" "$container"
+  if ! run_native_ydl --no-playlist --no-simulate --no-overwrites \
+    -f "$format" --format-sort-force -S 'height,+size,+br' \
+    --merge-output-format "$container" --remux-video "$container" \
+    --add-metadata --embed-chapters \
+    --no-write-subs --no-write-auto-subs --no-embed-subs \
+    -o "${work_dir//\%/%%}/source.%(ext)s" -- "$url"; then
     printf 'Download failed. Any partial files are retained in: %s\n' "$work_dir" >&2
     return 1
   fi
 
   if [ ! -s "$source" ]; then
-    printf 'Error: expected MP4 not found. Check: %s\n' "$work_dir" >&2
+    printf 'Error: expected native file not found. Check: %s\n' "$work_dir" >&2
     return 1
   fi
 
   codec=$(video_codec_ydl "$source") || codec=''
-  if [ -z "$codec" ]; then
-    printf 'Error: could not identify downloaded video. Retained in: %s\n' "$work_dir" >&2
+  actual_height=$(video_height_ydl "$source") || actual_height=''
+  if ! [[ "$codec" =~ ^[a-zA-Z0-9_]+$ && "$actual_height" =~ ^[0-9]+$ ]]; then
+    printf 'Error: could not identify video codec or resolution. Retained in: %s\n' "$work_dir" >&2
+    return 1
+  fi
+  if [ "$actual_height" -gt "$height" ]; then
+    printf 'Error: downloaded height exceeds requested maximum. Retained in: %s\n' "$work_dir" >&2
     return 1
   fi
 
-  if [ "$codec" = hevc ]; then
-    printf '\nAlready HEVC; copying video without quality loss...\n'
-    video_args=(-c:v copy)
-  else
-    printf '\nConverting %s to HEVC (x265, CRF %s, preset %s)...\n' \
-      "$codec" "$YDL_HEVC_CRF" "$YDL_HEVC_PRESET"
-    video_args=(-c:v libx265 -crf "$YDL_HEVC_CRF" -preset "$YDL_HEVC_PRESET")
+  target="${stem}.${actual_height}p.WEBRip.${codec}.${container}"
+  if [ "$actual_height" -lt "$height" ]; then
+    printf 'Available resolution: %sp (requested maximum: %sp).\n' "$actual_height" "$height"
   fi
 
-  # Copy every downloaded audio/subtitle track, preserve metadata and chapters,
-  # and use hvc1 for improved compatibility with Apple devices and QuickTime.
-  if ! ffmpeg -nostdin -hide_banner -n -i "$source" \
-    -map 0:V:0 -map '0:a?' -map '0:s?' -map_metadata 0 -map_chapters 0 \
-    -c:a copy -c:s copy "${video_args[@]}" -tag:v hvc1 -movflags +faststart "$converted"; then
-    printf 'HEVC conversion failed. Original download retained in: %s\n' "$work_dir" >&2
+  # Move the verified native video into place without overwriting any file.
+  if [ -e "$target" ] || ! mv -n -- "$source" "$target" || \
+     [ -e "$source" ] || [ ! -s "$target" ]; then
+    printf 'Error: could not publish without overwriting. File retained in: %s\n' "$work_dir" >&2
     return 1
   fi
-
-  final_codec=$(video_codec_ydl "$converted") || final_codec=''
-  if [ ! -s "$converted" ] || [ "$final_codec" != hevc ]; then
-    printf 'Error: output did not pass HEVC verification. Original retained in: %s\n' "$work_dir" >&2
-    return 1
-  fi
-
-  # Only publish a verified file. Do not silently overwrite another download.
-  if ! mv -n "$converted" "$target" || [ -e "$converted" ] || [ ! -s "$target" ]; then
-    printf 'Error: could not publish final file. Files retained in: %s\n' "$work_dir" >&2
-    return 1
-  fi
-
-  # Remove only the original staging MP4 after the verified result is published.
-  if ! rm -f "$source" || ! rmdir "$work_dir" 2>/dev/null; then
+  if ! rmdir "$work_dir" 2>/dev/null; then
     printf 'Note: staging files remain in %s\n' "$work_dir"
   fi
 
-  printf '\nSaved HEVC video: %s\n' "$target"
+  YDL_LAST_OUTPUT="$target"
+  printf '\nSaved native %s video (%sp, no re-encoding): %s\n' "$codec" "$actual_height" "$target"
 }
 
 # Shared workflow for movies and episodes.
 download_video_and_subtitles_ydl() {
-  local url="$1" target="$2" height="$3"
-  download_hevc_video_ydl "$url" "$target" "$height" || return 1
-  if ! download_subtitles_ydl "$url" "$target"; then
+  local url="$1" stem="$2" height="$3"
+  local YDL_LAST_OUTPUT=''
+  download_native_video_ydl "$url" "$stem" "$height" || return 1
+  if ! download_subtitles_ydl "$url" "$YDL_LAST_OUTPUT"; then
     printf 'Warning: video saved, but subtitle download/conversion failed.\n' >&2
   fi
-  printf '\nFinished: %s\n' "$target"
+  printf '\nFinished: %s\n' "$YDL_LAST_OUTPUT"
 }
 
 # Function to handle TV show downloads.
@@ -195,7 +232,7 @@ download_tv_show_ydl() {
       continue
     fi
 
-    filename="${show_folder}/${show_name}.S${season}E${episode_number}.${height}p.WEBRip.x265.mp4"
+    filename="${show_folder}/${show_name}.S${season}E${episode_number}"
     if ! download_video_and_subtitles_ydl "$episode_url" "$filename" "$height"; then
       printf 'Episode %s failed; continuing to next episode.\n' "$episode_number" >&2
     fi
@@ -206,8 +243,8 @@ download_tv_show_ydl() {
 download_movie_ydl() {
   local filename height
   height=$(resolution_height_ydl "$movie_resolution") || return 1
-  filename="${movie_name}.${movie_year}.${height}p.WEBRip.x265.mp4"
-  printf '\nDownloading %s...\n' "$filename"
+  filename="${movie_name}.${movie_year}"
+  printf '\nDownloading %s (up to %sp)...\n' "$filename" "$height"
   download_video_and_subtitles_ydl "$movie_url" "$filename" "$height"
 }
 
